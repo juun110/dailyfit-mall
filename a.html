@@ -77,6 +77,7 @@
   .radio:disabled { color: #BBB; }
   .warn { font-size: 13px; color: #E5484D; margin: 4px 0 8px; }
   .sheet .bottom-bar { position: sticky; transform: none; left: 0; margin: 8px -16px 0; width: auto; }
+  .size-guide-link[hidden] { display: none; }
   .option-size-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
   .size-guide-link { min-height: 36px; font-size: 13px; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
   body:has(.size-guide[open]) { overflow: hidden; }
@@ -290,7 +291,7 @@ function DetailPage() {
     </div>
     <div class="tabs"><span class="tab on">상품정보</span><span class="tab">리뷰 ${p.reviews}</span><span class="tab">문의</span></div>
     ${detailImages}
-    ${detailSizeTable(measure)}
+    <div id="detail-measurement">${detailSizeTable(measure)}</div>
     <p class="notice">배송: 결제 후 1~3일 이내 출고 · 교환/반품: 수령 후 7일 이내 신청 가능</p>
     <div class="bottom-bar">
       <button class="heart" aria-label="찜하기">♡</button>
@@ -303,30 +304,98 @@ function detailSizeTable(measure) {
   if (!measure) return "";
   return `<div class="size-table">
     <h4>실측 사이즈 (cm)</h4>
-    <table><tr><th>사이즈</th>${measure.cols.map((c) => `<th>${c}</th>`).join("")}</tr>
+    <table><tr><th>사이즈</th>${measure.cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>
     ${Object.entries(measure.rows).map(([s, v]) => `<tr><td>${s}</td>${v.map((x) => `<td>${x}</td>`).join("")}</tr>`).join("")}
     </table>
   </div>`;
 }
 
-function approvedRows(p, stored) {
-  const rows = JSON.parse(stored)?.[p.id]?.approved;
-  if (!p.measure || !rows) return null;
-  const valid = p.sizes.every(({ size }) =>
-    Array.isArray(rows[size]) && rows[size].length === p.measure.cols.length &&
-    rows[size].every((value) => Number.isFinite(value) && value > 0)
-  );
-  return valid ? Object.fromEntries(p.sizes.map(({ size }) => [size, rows[size]])) : null;
+const draftColumns = {
+  shirt: ["어깨", "가슴", "총장"],
+  skirt: ["허리", "엉덩이", "총장"],
+  bag: ["가로", "세로"]
+};
+
+const defaultMethods = {
+  허리: ["둘레", "허리단을 한 바퀴 잰 둘레"],
+  허벅지: ["단면", "가랑이 봉제선 바로 아래를 가로로 잰 단면"],
+  밑위: ["길이", "앞 허리단 위쪽에서 가랑이 봉제선이 만나는 지점까지의 길이"],
+  어깨: ["길이", "양쪽 어깨 봉제선 끝 사이를 직선으로 잰 길이"],
+  가슴: ["단면", "양쪽 겨드랑이 봉제선 사이를 가로로 잰 단면"]
+};
+
+function escapeHtml(value) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(value).replace(/[&<>"']/g, (character) => entities[character]);
+}
+
+function measureTemplate(p) {
+  const cols = p.measure?.cols ?? draftColumns[p.shape] ?? [];
+  const methods = cols.map((label) => {
+    if (label === "총장") {
+      const method = ["pants", "skirt"].includes(p.shape)
+        ? "허리단 위쪽에서 밑단까지 옆선을 따라 잰 길이"
+        : "어깨의 가장 높은 지점에서 밑단까지 잰 길이";
+      return { basis: "길이", method };
+    }
+    const [basis, method] = defaultMethods[label] ?? ["단면", ""];
+    return { basis, method };
+  });
+  const rows = Object.fromEntries(p.sizes.map(({ size }) => [
+    size, cols.map((_, index) => p.measure?.rows[size]?.[index] ?? null)
+  ]));
+  return { cols, rows, methods, note: "", exposure: "on" };
+}
+
+function normalizeMeasure(p, stored) {
+  const template = measureTemplate(p);
+  if (!stored || typeof stored !== "object") return template;
+  // 이전 프로토타입에서 저장한 사이즈별 행도 읽는다.
+  const rows = stored.rows ?? stored;
+  return {
+    ...template,
+    rows: Object.fromEntries(p.sizes.map(({ size }) => [
+      size, template.cols.map((_, index) => {
+        const value = rows[size]?.[index];
+        return Number.isFinite(value) && value > 0 ? value : null;
+      })
+    ])),
+    methods: template.methods.map(({ basis, method }, index) => {
+      const storedMethod = stored.methods?.[index];
+      return {
+        basis: ["단면", "둘레", "길이"].includes(storedMethod?.basis) ? storedMethod.basis : basis,
+        method: typeof storedMethod?.method === "string" ? storedMethod.method.trim() : method
+      };
+    }),
+    note: typeof stored.note === "string" ? stored.note.trim() : "",
+    exposure: ["on", "off", "stopped"].includes(stored.exposure) ? stored.exposure : "on"
+  };
+}
+
+function isCompleteMeasure(measure) {
+  return measure.cols.length > 0 &&
+    Object.values(measure.rows).every((values) => values.every((value) => Number.isFinite(value) && value > 0)) &&
+    measure.methods.every(({ basis, method }) => basis && method.trim());
+}
+
+function getPublishedMeasure(p, record) {
+  if (record?.approved) {
+    const approved = normalizeMeasure(p, record.approved);
+    if (isCompleteMeasure(approved)) return approved;
+  }
+  return p.measure ? measureTemplate(p) : null;
 }
 
 function publishedMeasurements(p) {
   try {
-    const rows = approvedRows(p, localStorage.getItem(SIZE_GUIDE_STORAGE_KEY));
-    if (rows) return { cols: p.measure.cols, rows };
+    return getPublishedMeasure(p, JSON.parse(localStorage.getItem(SIZE_GUIDE_STORAGE_KEY))?.[p.id]);
   } catch {
-    // 저장소에 접근할 수 없으면 카탈로그의 실측값을 사용한다.
+    return getPublishedMeasure(p);
   }
-  return p.measure;
+}
+
+function isGuideVisible(p, measure) {
+  return measure?.exposure === "on" && getSizeGuideMeasurements(p, measure).length > 0;
 }
 
 // ===================================================
@@ -335,7 +404,7 @@ function publishedMeasurements(p) {
 function openSheet() {
   state.sheetOpen = true;
   render();
-  if (document.querySelector(".size-guide-link")) trackSizeGuide("size_guide_impression");
+  if (document.querySelector(".size-guide-link:not([hidden])")) trackSizeGuide("size_guide_impression");
 }
 function closeSheet() { state.sheetOpen = false; state.selectedSize = null; state.warn = false; render(); }
 function pickSize(size) {
@@ -344,14 +413,6 @@ function pickSize(size) {
   render();
   trackSizeGuide("size_option_select");
 }
-
-const measurementMethods = {
-  "허리": "허리단을 한 바퀴 잰 둘레",
-  "허벅지": "가랑이 봉제선 바로 아래를 가로로 잰 단면",
-  "밑위": "앞 허리단 위쪽에서 가랑이 봉제선이 만나는 지점까지의 길이",
-  "어깨": "양쪽 어깨 봉제선 끝 사이를 직선으로 잰 길이",
-  "가슴": "양쪽 겨드랑이 봉제선 사이를 가로로 잰 단면"
-};
 
 function trackSizeGuide(event, details = {}) {
   (window.dataLayer ??= []).push({
@@ -362,25 +423,25 @@ function trackSizeGuide(event, details = {}) {
   });
 }
 
-function getSizeGuideMeasurements(p, measure) {
+function getSizeGuideMeasurements(p, measure, includeEmpty = false) {
   const { cols, rows } = measure ?? {};
   if (!Array.isArray(cols) || !rows) return [];
   return cols.flatMap((label, index) => {
     const values = p.sizes.map(({ size }) => rows[size]?.[index]);
-    return values.some(Number.isFinite) ? [{ label, values }] : [];
+    return includeEmpty || values.some(Number.isFinite) ? [{ label, values, ...measure.methods[index] }] : [];
   });
 }
 
 function OptionSheet(p, measure) {
-  const hasGuide = getSizeGuideMeasurements(p, measure).length > 0;
+  const hasGuide = isGuideVisible(p, measure);
   return `<div class="dim" onclick="closeSheet()"></div>
     <div class="sheet" role="dialog" aria-label="옵션 선택">
       <div class="handle"></div>
       <div class="sheet-head"><b>옵션 선택</b></div>
-      ${hasGuide ? `<div class="option-size-head">
+      <div class="option-size-head">
         <p class="label">사이즈</p>
-        <button class="size-guide-link" type="button" aria-haspopup="dialog" onclick="openSizeGuide()">실측 사이즈 가이드</button>
-      </div>` : '<p class="label">사이즈</p>'}
+        <button class="size-guide-link" type="button" aria-haspopup="dialog" ${hasGuide ? "" : "hidden"} onclick="openSizeGuide()">실측 사이즈 가이드</button>
+      </div>
       ${p.sizes.map((s) => `
         <button class="radio ${state.selectedSize === s.size ? "on" : ""}" ${s.stock === "품절" ? "disabled" : ""} onclick="pickSize('${s.size}')">
           <span class="dot"></span>${s.size}${s.stock !== "있음" ? `<span class="stock">${s.stock}</span>` : ""}
@@ -390,27 +451,28 @@ function OptionSheet(p, measure) {
         <button class="btn line" onclick="addToCart(false)">장바구니</button>
         <button class="btn" onclick="addToCart(true)">바로 구매</button>
       </div>
-      ${hasGuide ? `<dialog class="size-guide" aria-labelledby="size-guide-title">
+      ${sizeGuideDialog()}
+    </div>`;
+}
+
+function sizeGuideDialog() {
+  return `<dialog class="size-guide" aria-labelledby="size-guide-title">
         <header class="size-guide-head">
           <div class="handle"></div>
           <div class="sheet-head">
             <h2 id="size-guide-title">실측 사이즈 가이드</h2>
-            <button class="size-guide-close" type="button" onclick="history.back()" autofocus>닫기</button>
+            <button class="size-guide-close" type="button" onclick="closeSizeGuide()" autofocus>닫기</button>
           </div>
         </header>
         <div class="size-guide-body"></div>
-      </dialog>` : ""}
-    </div>`;
+      </dialog>`;
 }
 
-function sizeGuideContent(p, measurements) {
+function sizeGuideContent(p, measurements, note) {
   const hasMissingValues = measurements.some(({ values }) => values.some((value) => !Number.isFinite(value)));
-  const methods = measurements.map(({ label }) => {
-    const method = label === "총장"
-      ? (p.shape === "pants" ? "허리단 위쪽에서 밑단까지 옆선을 따라 잰 길이" : "어깨의 가장 높은 지점에서 밑단까지 잰 길이")
-      : measurementMethods[label];
-    return method ? `<div><dt>${label}</dt><dd>${method}</dd></div>` : "";
-  }).join("");
+  const methods = measurements.filter(({ method }) => method).map(({ label, basis, method }) =>
+    `<div><dt>${escapeHtml(label)} · ${escapeHtml(basis)}</dt><dd>${escapeHtml(method)}</dd></div>`
+  ).join("");
 
   return `<div class="size-guide-table">
     <table>
@@ -427,14 +489,15 @@ function sizeGuideContent(p, measurements) {
   </div>
   ${hasMissingValues ? '<p class="size-guide-note">— 실측 정보를 확인할 수 없는 항목</p>' : ""}
   ${methods ? `<section class="size-guide-methods">
-    <h3>측정 방법</h3>
+    <h3>실측 사이즈 측정 방법</h3>
     <dl>${methods}</dl>
-  </section>` : ""}`;
+  </section>` : ""}
+  ${note ? `<p class="size-guide-note">${escapeHtml(note)}</p>` : ""}`;
 }
 
 function openSizeGuide() {
   const guide = document.querySelector(".size-guide");
-  if (!guide || guide.open) return;
+  if (!guide || guide.open || !document.querySelector(".size-guide-link:not([hidden])")) return;
   trackSizeGuide("size_guide_click");
   history.pushState({ sizeGuideProduct: state.productId }, "");
   showSizeGuide(guide);
@@ -444,19 +507,27 @@ function showSizeGuide(guide) {
   const p = findProduct(state.productId);
   const hasMeasurements = updateSizeGuideContent(guide, p, publishedMeasurements(p));
   guide.querySelector(".size-guide-body").scrollTop = 0;
+  guide.querySelector(".size-guide-close").disabled = false;
   guide.oncancel = (event) => {
     event.preventDefault();
-    history.back();
+    closeSizeGuide();
   };
   guide.showModal();
   if (hasMeasurements) trackSizeGuide("size_guide_view");
 }
 
-function updateSizeGuideContent(guide, p, measure) {
-  const measurements = getSizeGuideMeasurements(p, measure);
+function closeSizeGuide() {
+  const closeButton = document.querySelector(".size-guide[open] .size-guide-close");
+  if (!closeButton || closeButton.disabled) return;
+  closeButton.disabled = true;
+  history.back();
+}
+
+function updateSizeGuideContent(guide, p, measure, includeEmpty = false) {
+  const measurements = getSizeGuideMeasurements(p, measure, includeEmpty);
   const body = guide.querySelector(".size-guide-body");
   const scrollTop = body.scrollTop;
-  body.innerHTML = measurements.length ? sizeGuideContent(p, measurements) : '<p>실측 정보를 확인할 수 없습니다.</p>';
+  body.innerHTML = measurements.length ? sizeGuideContent(p, measurements, measure.note) : '<p>실측 정보를 확인할 수 없습니다.</p>';
   body.scrollTop = scrollTop;
   return measurements.length > 0;
 }
@@ -464,26 +535,48 @@ function updateSizeGuideContent(guide, p, measure) {
 window.addEventListener("storage", (event) => {
   if (state.page !== "detail" || (event.key !== SIZE_GUIDE_STORAGE_KEY && event.key !== null)) return;
   const p = findProduct(state.productId);
-  if (!p.measure) return;
   const measure = publishedMeasurements(p);
-  const table = document.querySelector(".size-table");
-  const markup = detailSizeTable(measure);
-  if (table) table.outerHTML = markup;
+  document.getElementById("detail-measurement").innerHTML = detailSizeTable(measure);
+  const link = document.querySelector(".size-guide-link");
+  if (!link) return;
+  link.hidden = !isGuideVisible(p, measure);
   const guide = document.querySelector(".size-guide[open]");
-  if (guide) updateSizeGuideContent(guide, p, measure);
+  if (guide && !previewActive) {
+    if (link.hidden) closeSizeGuide();
+    else updateSizeGuideContent(guide, p, measure);
+  }
 });
 
 window.addEventListener("popstate", (event) => {
   const guide = document.querySelector(".size-guide");
-  if (!guide) return;
+  if (!guide || previewActive) return;
   if (guide.open) {
     guide.close();
-    document.querySelector(".size-guide-link").focus();
+    const focusTarget = document.querySelector(".size-guide-link:not([hidden])") ??
+      document.querySelector(".radio.on") ?? document.querySelector(".radio:not(:disabled)");
+    focusTarget?.focus();
     trackSizeGuide("size_guide_return");
-  } else if (event.state?.sizeGuideProduct === state.productId) {
+  } else if (event.state?.sizeGuideProduct === state.productId && document.querySelector(".size-guide-link:not([hidden])")) {
     showSizeGuide(guide);
   }
 });
+
+let previewActive = false;
+
+function showOperatorPreview(p, measure, onClose) {
+  previewActive = true;
+  document.getElementById("app").innerHTML = `<div class="dim"></div>${sizeGuideDialog()}`;
+  const guide = document.querySelector(".size-guide");
+  updateSizeGuideContent(guide, p, measure, true);
+  guide.querySelector(".size-guide-close").onclick = () => guide.close();
+  guide.onclose = onClose;
+  guide.showModal();
+}
+
+window.sizeGuideModel = {
+  products: PRODUCTS, storageKey: SIZE_GUIDE_STORAGE_KEY, measureTemplate,
+  normalizeMeasure, isCompleteMeasure, getPublishedMeasure, isGuideVisible, showOperatorPreview
+};
 
 function addToCart(buyNow) {
   if (!state.selectedSize) { state.warn = true; render(); return; }
